@@ -1,0 +1,304 @@
+---
+title: "Basic scRNA-seq analysis guide with Seurat"
+author: "Alma de Maria López Sebastià"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=F}
+knitr::opts_chunk$set(echo = T, eval = F)
+```
+
+## Purpose of this notebook
+
+This is a step by step guide to the standard Seurat pipeline for analyzing scRNA-seq data, from loading the counts matrix to having annotated clusters. The idea is for it to work as a quick reference template whenever a new dataset needs to be processed, with short explanations of why each step is done, not just the code.
+
+This is not an exhaustive guide to every option Seurat offers. It is the basic version that covers most of the standard cases, meant to be adapted quickly when the data changes.
+
+This guide was put together by me as personal reference material, based on my experience working with scRNA-seq data during my bioinformatics internship. The general structure of the pipeline (QC, normalization, variable feature selection, scaling, PCA, clustering, UMAP) follows the standard workflow described in the official Seurat tutorial, the PBMC3k tutorial from the Satija Lab, available at <https://satijalab.org/seurat/articles/pbmc3k_tutorial>. The explanations, the order of presentation, the doublet detection section, and the annotation validation notes are my own work, based on experience gained while analyzing my own datasets.
+
+## 0. Required libraries
+
+```{r libraries}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+```
+
+If this is the first time using some of these, install with `install.packages()` or, for Bioconductor packages (such as `scDblFinder`, used further below), with `BiocManager::install()`.
+
+## 1. Loading the data
+
+Data usually comes as CellRanger output (a folder with `matrix.mtx`, `barcodes.tsv` and `features.tsv`, or their compressed `.gz` versions). It is loaded with `Read10X()` and then the Seurat object is created.
+
+```{r load_data}
+# adjust the path to wherever the CellRanger filtered_feature_bc_matrix folder is
+raw_data <- Read10X(data.dir = "path/filtered_feature_bc_matrix")
+
+seurat_obj <- CreateSeuratObject(
+  counts = raw_data,
+  project = "my_project",
+  min.cells = 3,      # discard genes detected in fewer than 3 cells
+  min.features = 200  # discard cells with fewer than 200 detected genes
+)
+
+seurat_obj
+```
+
+The `min.cells` and `min.features` filters are a very loose first pass, just to avoid carrying genes or cells that are clearly noise from the start. The real QC filtering comes next.
+
+## 2. Quality control (QC)
+
+Before doing anything else, cell quality needs to be checked. The three parameters almost always looked at are:
+
+-   `nFeature_RNA`: number of distinct genes detected per cell. Very low can mean an empty or low quality cell, very high can mean a doublet.
+-   `nCount_RNA`: total number of UMIs (RNA molecules) per cell.
+-   `percent.mt`: percentage of reads coming from mitochondrial genes. High values usually indicate stressed or apoptotic cells, because when the cell membrane breaks, cytoplasmic RNA is lost but mitochondrial RNA is more protected.
+
+```{r qc_metrics}
+seurat_obj[["percent.mt"]] <- PercentageFeatureSet(seurat_obj, pattern = "^MT-")
+
+VlnPlot(seurat_obj, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+```
+
+It is also useful to check whether there is correlation between nCount and percent.mt, or between nCount and nFeature, to spot unusual patterns before deciding on cutoff thresholds.
+
+```{r qc_scatter}
+plot1 <- FeatureScatter(seurat_obj, feature1 = "nCount_RNA", feature2 = "percent.mt")
+plot2 <- FeatureScatter(seurat_obj, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+plot1 + plot2
+```
+
+### Filtering
+
+The exact thresholds depend on the tissue and the experiment, there is no single number that works for every case. These are reasonable starting values, but the violin plots of the actual dataset should be checked before deciding:
+
+```{r filtering}
+seurat_obj <- subset(seurat_obj, subset = nFeature_RNA < 2000 & percent.mt < 20)
+
+seurat_obj
+```
+
+The upper limit on `nFeature_RNA` also helps filter out likely doublets at this early stage (a cell with an unusually high number of detected genes may actually be two cells captured together), although a more thorough doublet detection should use a dedicated tool (see section 9).
+
+## 3. Normalization
+
+Each cell can have a different sequencing depth, so normalization is needed before comparing expression between cells. The standard method is LogNormalize, which scales each cell to a fixed total and applies a log transformation.
+
+```{r normalization}
+seurat_obj <- NormalizeData(seurat_obj, normalization.method = "LogNormalize", scale.factor = 10000)
+```
+
+## 4. Variable features
+
+Not every gene contributes equally when it comes to distinguishing cell types. Many genes have similar expression across all cells and are not useful for clustering. `FindVariableFeatures()` selects the genes that vary the most between cells, which are the ones that actually matter for clustering.
+
+```{r variable_features}
+seurat_obj <- FindVariableFeatures(seurat_obj, selection.method = "vst", nfeatures = 2000)
+
+top10 <- head(VariableFeatures(seurat_obj), 10)
+
+plot_vf <- VariableFeaturePlot(seurat_obj)
+LabelPoints(plot = plot_vf, points = top10, repel = TRUE)
+```
+
+## 5. Scaling
+
+Before PCA, the data needs to be scaled (each gene centered to mean 0 and variance 1). This step matters so that genes with very high expression do not dominate the PCA just because of their magnitude.
+
+One important point is to scale only the variable features, not every gene in the dataset. Scaling `rownames(seurat_obj)` in full (all genes) makes the object much heavier in memory without adding anything useful, since PCA only uses the variable features anyway.
+
+```{r scaling}
+seurat_obj <- ScaleData(seurat_obj, features = VariableFeatures(seurat_obj))
+```
+
+## 6. PCA
+
+Reduces the dimensionality of the data to a manageable number of principal components, which capture most of the real biological variation (and less noise) compared to using every gene separately.
+
+```{r pca}
+seurat_obj <- RunPCA(seurat_obj, features = VariableFeatures(seurat_obj))
+
+DimPlot(seurat_obj, reduction = "pca")
+```
+
+### Elbow plot: how many components to use
+
+To decide how many principal components to use in the following steps (clustering, UMAP), an elbow plot is usually checked, keeping the number of PCs right before the curve flattens out.
+
+```{r elbow}
+ElbowPlot(seurat_obj, ndims = 30)
+```
+
+This is used to decide, for example, to keep the first 15 PCs if the explained variance stops dropping much beyond that point.
+
+## 7. Clustering
+
+With the dimensions already chosen, a neighbor graph is built (`FindNeighbors`) and then cells are grouped into clusters (`FindClusters`).
+
+```{r clustering}
+my_dims <- 1:15
+
+seurat_obj <- FindNeighbors(seurat_obj, dims = my_dims)
+seurat_obj <- FindClusters(seurat_obj, resolution = 0.5)
+```
+
+Resolution controls how many clusters come out: higher gives more clusters (more granular), lower gives fewer clusters (more merged). 0.5 is a typical starting point, but if populations that should be separate end up merged, or the opposite, a cluster splits without clear biological meaning, it is worth trying other resolutions.
+
+## 8. UMAP
+
+UMAP is only for visualizing the clusters in two dimensions, it is not used for the clustering itself (that was already done in the previous step using the PCs).
+
+```{r umap}
+seurat_obj <- RunUMAP(seurat_obj, dims = my_dims)
+
+DimPlot(seurat_obj, reduction = "umap", label = TRUE)
+```
+
+## 9. Doublet detection
+
+A doublet is a technical artifact: two distinct cells captured in the same droplet during sequencing, ending up recorded under a single barcode. This generates a hybrid transcriptional profile that clustering sometimes groups as if it were a real cell type, when it does not actually exist as a biological cell.
+
+It is worth running a doublet detector before annotating, especially if any cluster has contradictory or unclear markers.
+
+```{r doublets}
+library(scDblFinder)
+library(SingleCellExperiment)
+
+sce_obj <- as.SingleCellExperiment(seurat_obj, assay = "RNA")
+sce_obj <- scDblFinder(sce_obj)
+
+seurat_obj$scDblFinder_score <- sce_obj$scDblFinder.score
+seurat_obj$scDblFinder_class <- sce_obj$scDblFinder.class
+
+# doublet rate per cluster
+prop.table(table(seurat_obj$seurat_clusters, seurat_obj$scDblFinder_class), margin = 1) * 100
+```
+
+If a cluster shows a very high doublet rate (for example above 50 or 80 percent) compared to the rest of the dataset, that is a strong signal that the cluster is not a real population and should probably be excluded further on, before the final annotation.
+
+## 10. Cluster markers
+
+To annotate each cluster with a cell type, the genes that distinguish it from the rest need to be identified first.
+
+```{r markers}
+cluster_markers <- FindAllMarkers(seurat_obj, only.pos = TRUE, logfc.threshold = 0.25)
+
+cluster_markers_list <- split(cluster_markers, cluster_markers$cluster)
+
+cluster_markers_sorted <- lapply(cluster_markers_list, function(df) {
+  df[order(df$avg_log2FC, decreasing = TRUE), ]
+})
+
+top_genes_per_cluster <- lapply(cluster_markers_sorted, function(df) head(df$gene, 10))
+# Consider increase the value for the top if you obtain mixed signals or subclustering specific regions
+top_genes_per_cluster # check them 
+```
+
+With this list, for each cluster, the top genes are compared against known canonical markers of a given cell type. It helps to keep a reference list of classic markers for the tissue being worked with (for example CD3D/CD3E for T cells, CD19/CD79A for B cells, CD14 for monocytes, and so on depending on the context).
+
+## 11. Validating the annotation
+
+It is not a good idea to annotate using only the automatic list from `FindAllMarkers`, especially if a cluster's gene list is dominated by poorly annotated intergenic transcripts (prefixes such as AC, AL, LINC) or if the top marker is not specific to the biological context. Before finalizing an annotation, it helps to:
+
+1.  Check the cluster's position in the UMAP: biologically related populations should sit close together in the space, not scattered without any clear pattern.
+2.  Confirm the expression of specific markers with `VlnPlot` or `FeaturePlot`, instead of relying only on the top of the automatic list.
+
+```{r validation_example}
+# generic example, adjust genes and cluster as needed
+VlnPlot(seurat_obj, features = c("MARKER_1", "MARKER_2", "MARKER_3"), idents = "X")
+
+FeaturePlot(seurat_obj, features = c("MARKER_1", "MARKER_2"), reduction = "umap")
+```
+
+If a cluster shows markers from two different identities mixed together, there are two possibilities that should not be resolved the same way:
+
+-   It could be a genuine transitional state (for example, a differentiation gradient between two related cell types), in which case forcing a split is not a good idea.
+-   It could be two distinct populations merged due to insufficient resolution, in which case increasing resolution or running subclustering only in that area with `FindSubCluster()` is worth doing.
+
+It helps to check whether the marker pattern is a continuous gradient across neighboring clusters (first case) or a clear bimodality within the same cluster (second case), before deciding which one applies.
+
+## 12. Final annotation
+
+Once each cluster's identity has been decided, it gets renamed using a named vector.
+
+```{r final_annotation}
+new.cluster.ids <- c(
+  "0" = "Cell type 1",
+  "1" = "Cell type 2",
+  "2" = "Cell type 3"
+  # complete according to the actual number of clusters
+)
+
+# safety check before applying the mapping
+stopifnot(all(names(new.cluster.ids) %in% levels(seurat_obj)))
+stopifnot(all(levels(seurat_obj) %in% names(new.cluster.ids)))
+
+seurat_obj <- RenameIdents(seurat_obj, new.cluster.ids)
+seurat_obj$cell_type <- Idents(seurat_obj)
+
+DimPlot(seurat_obj, reduction = "umap", label = TRUE, group.by = "cell_type") +
+  ggtitle("Final annotation")
+```
+
+If clusters with a very high doublet rate were detected in step 9, this is the point to exclude them before continuing with downstream analysis:
+
+```{r exclude_doublets}
+# example, if cluster "X" was confirmed as doublet
+seurat_obj <- subset(seurat_obj, subset = cell_type != "Doublet (excluded)")
+seurat_obj$cell_type <- droplevels(seurat_obj$cell_type)
+Idents(seurat_obj) <- "cell_type"
+```
+
+A recommendation is to create a palette of your own to have a better visualization of the data in the DimPlot() and maintain consistent across multiple analysis.
+
+## 13. Saving and Reading the object
+
+```{r save}
+saveRDS(seurat_obj, file = "seurat_obj_annotated.rds")
+```
+
+Saving the annotated object avoids having to repeat the entire pipeline every time a new analysis is needed on the same data.
+
+```{r}
+seurat_obj <- readRDS(file = "seurat_obj_annotated.rds")
+```
+
+## Pipeline summary
+
+1.  Load data and create the Seurat object
+2.  QC (nFeature, nCount, percent.mt) and filtering
+3.  Normalization
+4.  Variable feature selection
+5.  Scaling (variable features only)
+6.  PCA and choice of dimensions (elbow plot)
+7.  Clustering (FindNeighbors plus FindClusters)
+8.  UMAP for visualization
+9.  Doublet detection
+10. Cluster markers (FindAllMarkers)
+11. Annotation validation (UMAP plus targeted markers)
+12. Final annotation and exclusion of invalid clusters
+13. Save the object and Read the object
+
+## Final notes
+
+This pipeline is a starting point, not a fixed recipe. Things that almost always need adjusting depending on the specific dataset:
+
+-   QC thresholds (nFeature, percent.mt) change depending on tissue and technology used.
+-   The number of dimensions (PCs) and the clustering resolution are almost never the same across different datasets, they need to be checked every time.
+-   The final annotation should always be justified with more than one source of evidence (marker, spatial position, and doublet QC when needed), not just the automatic top gene list.
+
+## References
+
+Guide put together by Alma de Maria López Sebastià, based on the standard workflow from the official Seurat tutorial:
+
+Satija Lab. Seurat: PBMC3k Guided Clustering Tutorial. <https://satijalab.org/seurat/articles/pbmc3k_tutorial> (accessed 2026).
+
+Hao Y, Hao S, Andersen-Nissen E, et al. Integrated analysis of multimodal single-cell data. Cell. 2021;184(13):3573-3587.
+
+For doublet detection:
+
+Germain PL, Lun A, Garcia Meixide C, Macnair W, Robinson MD. Doublet identification in single-cell sequencing data using scDblFinder. F1000Research. 2021.
